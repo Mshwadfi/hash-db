@@ -79,7 +79,7 @@ func newTestExecutor(t *testing.T) *Executor {
 		bm.FlushAll()
 		dm.Close()
 	})
-	return NewExecutor(cat)
+	return NewExecutor(cat, nil)
 }
 
 // exec parses and executes one statement.
