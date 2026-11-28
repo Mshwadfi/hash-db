@@ -7,6 +7,7 @@ import (
 	"mydb/src/sql"
 	"mydb/src/storageLayer"
 	"mydb/src/tuple"
+	"mydb/src/wal"
 )
 
 func literalToValue(lit sql.Literal, typ tuple.TypeID) (tuple.Value, error) {
@@ -44,10 +45,11 @@ func literalToValue(lit sql.Literal, typ tuple.TypeID) (tuple.Value, error) {
 
 type Executor struct {
 	catalog *catalog.Catalog
+	log     *wal.Log
 }
 
-func NewExecutor(catalog *catalog.Catalog) *Executor {
-	return &Executor{catalog: catalog}
+func NewExecutor(catalog *catalog.Catalog, log *wal.Log) *Executor {
+	return &Executor{catalog: catalog, log: log}
 }
 
 type Result struct {
@@ -58,6 +60,21 @@ type Result struct {
 
 // execute function that take a statment and execute it
 func (e *Executor) Execute(stmt sql.Statement) (*Result, error) {
+	res, err := e.execute(stmt)
+	if err != nil {
+		return nil, err
+	}
+
+	// we must log the change first then return res
+	if e.log != nil {
+		if err := e.log.FlushAll(); err != nil {
+			return nil, fmt.Errorf("failed to make the change durable: %w", err)
+		}
+	}
+	return res, nil
+}
+
+func (e *Executor) execute(stmt sql.Statement) (*Result, error) {
 	switch s := stmt.(type) {
 	case *sql.CreateTableStatement:
 		return e.executeCreateTable(s)

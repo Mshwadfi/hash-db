@@ -4,6 +4,8 @@ import (
 	"container/list"
 	"errors"
 	"sync"
+
+	"mydb/src/wal"
 )
 
 var ErrNoUnpinnedFrames = errors.New("buffer pool: no unpinned frames available for eviction")
@@ -27,6 +29,7 @@ type BufferManager struct {
 	capacity  uint16
 	pageTable map[uint16]*list.Element
 	lruList   list.List
+	log       *wal.Log // nil = no write-ahead logging (used by tests)
 }
 
 func NewBufferManager(capacity uint16, dm *DiskManager) (*BufferManager, error) {
@@ -39,6 +42,30 @@ func NewBufferManager(capacity uint16, dm *DiskManager) (*BufferManager, error) 
 		capacity:  capacity,
 		pageTable: make(map[uint16]*list.Element),
 	}, nil
+}
+
+// attach the write-ahead log. must be called before any page is changed
+func (bm *BufferManager) SetLog(log *wal.Log) {
+	bm.mu.Lock()
+	defer bm.mu.Unlock()
+	bm.log = log
+}
+
+// the attached log, nil if there is none
+func (bm *BufferManager) Log() *wal.Log {
+	bm.mu.Lock()
+	defer bm.mu.Unlock()
+	return bm.log
+}
+
+// WAL rule: dirty page reach disk only after its log line written to log file
+func (bm *BufferManager) writeDirtyPage(fr *frame) error {
+	if bm.log != nil {
+		if err := bm.log.Flush(wal.LSN(fr.page.LSN())); err != nil {
+			return err
+		}
+	}
+	return bm.dm.WritePage(fr.pageId, fr.page)
 }
 
 func (bm *BufferManager) FetchPage(pageId uint16) (*Page, error) {
@@ -131,7 +158,7 @@ func (bm *BufferManager) evictPage() error {
 		}
 
 		if fr.isDirty {
-			if err := bm.dm.WritePage(fr.pageId, fr.page); err != nil {
+			if err := bm.writeDirtyPage(fr); err != nil {
 				return err
 			}
 
@@ -151,7 +178,7 @@ func (bm *BufferManager) FlushAll() error {
 	for elem := bm.lruList.Front(); elem != nil; elem = elem.Next() {
 		fr := elem.Value.(*frame)
 		if fr.isDirty {
-			if err := bm.dm.WritePage(fr.pageId, fr.page); err != nil {
+			if err := bm.writeDirtyPage(fr); err != nil {
 				return err
 			}
 			fr.isDirty = false

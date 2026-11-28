@@ -7,7 +7,7 @@ import (
 
 const (
 	PageSize      = 4096
-	HeaderSize    = 8
+	HeaderSize    = 16
 	SlotEntrySize = 5
 	NoNextPageId  = 0xFFFF
 )
@@ -23,6 +23,7 @@ type PageHeader struct {
 	FreeSpaceStart uint16
 	FreeSpaceEnd   uint16
 	NextPageId     uint16
+	PageLSN        uint64 // LSN of the last log record applied to this page, 0 = never logged
 }
 
 type SlotEntry struct {
@@ -60,6 +61,15 @@ func (p *Page) GetNextPageId() uint16 {
 
 func (p *Page) SetNextPageId(nextPageId uint16) {
 	binary.LittleEndian.PutUint16(p.Data[6:8], nextPageId)
+}
+
+// recovery compares this with a log record's LSN to know if the change is already on the page
+func (p *Page) LSN() uint64 {
+	return binary.LittleEndian.Uint64(p.Data[8:16])
+}
+
+func (p *Page) SetLSN(lsn uint64) {
+	binary.LittleEndian.PutUint64(p.Data[8:16], lsn)
 }
 
 // --------------------- header methods (private) -----------------------//

@@ -1,6 +1,9 @@
 package tablemanager
 
-import "mydb/src/storageLayer"
+import (
+	"mydb/src/storageLayer"
+	"mydb/src/wal"
+)
 
 // this is the parent responsible for collecting pages for the same togethr, and manading them
 
@@ -8,6 +11,22 @@ type TableHeap struct {
 	bm          *storageLayer.BufferManager
 	firstPageId uint16 // you start traversing from here and use page.next for next page, until you reach lastPageId
 	lastPageId  uint16 // you try to insert in this first if it has available space, if not then you allocate a new page and update this to point to the new page
+}
+
+// write ahead logging: append a record for a change already made to a pinned page,
+// then stamp the page with the record's LSN. the page must still be pinned, so the
+// buffer pool can't write it to disk before the log record exists.
+func (th *TableHeap) logChange(page *storageLayer.Page, rec *wal.Record) error {
+	log := th.bm.Log()
+	if log == nil {
+		return nil
+	}
+	lsn, err := log.Append(rec)
+	if err != nil {
+		return err
+	}
+	page.SetLSN(uint64(lsn))
+	return nil
 }
 
 func NewTableHeap(bm *storageLayer.BufferManager) (*TableHeap, error) {
@@ -74,6 +93,11 @@ func (th *TableHeap) Insert(record []byte) (storageLayer.RecordID, error) {
 		}
 
 		page.SetNextPageId(newPageId)
+		if logErr := th.logChange(page, &wal.Record{Type: wal.RecSetNext, PageID: th.lastPageId, NextPageID: newPageId}); logErr != nil {
+			th.bm.UnPinPage(th.lastPageId, true)
+			th.bm.UnPinPage(newPageId, false)
+			return storageLayer.RecordID{}, logErr
+		}
 		th.bm.UnPinPage(th.lastPageId, true) // old page's header changed
 
 		th.lastPageId = newPageId
@@ -84,6 +108,11 @@ func (th *TableHeap) Insert(record []byte) (storageLayer.RecordID, error) {
 
 	if err != nil {
 		th.bm.UnPinPage(th.lastPageId, false)
+		return storageLayer.RecordID{}, err
+	}
+
+	if err := th.logChange(page, &wal.Record{Type: wal.RecInsert, PageID: th.lastPageId, Slot: uint16(slotNumber), After: record}); err != nil {
+		th.bm.UnPinPage(th.lastPageId, true)
 		return storageLayer.RecordID{}, err
 	}
 
@@ -116,9 +145,21 @@ func (th *TableHeap) Delete(recordId storageLayer.RecordID) error {
 		return err
 	}
 
+	// keep the old bytes for the log record
+	before, err := page.Get(int(recordId.SlotNumber))
+	if err != nil {
+		th.bm.UnPinPage(recordId.PageId, false)
+		return err
+	}
+
 	err = page.Delete(int(recordId.SlotNumber))
 	if err != nil {
 		th.bm.UnPinPage(recordId.PageId, false)
+		return err
+	}
+
+	if err := th.logChange(page, &wal.Record{Type: wal.RecDelete, PageID: recordId.PageId, Slot: recordId.SlotNumber, Before: before}); err != nil {
+		th.bm.UnPinPage(recordId.PageId, true)
 		return err
 	}
 
@@ -132,8 +173,16 @@ func (th *TableHeap) Update(recordId storageLayer.RecordID, record []byte) (stor
 		return storageLayer.RecordID{}, false, err
 	}
 
+	// keep the old bytes for the log record
+	before, err := page.Get(int(recordId.SlotNumber))
+	if err != nil {
+		th.bm.UnPinPage(recordId.PageId, false)
+		return storageLayer.RecordID{}, false, err
+	}
+
 	err = page.Update(int(recordId.SlotNumber), record)
 
+	// moved row: Insert and Delete below log their own records
 	if err == storageLayer.ErrNotEnoughSpace {
 		// page.Update runs compact() internally before failing, so the
 		// page's bytes changed even though the opration failed.
@@ -154,6 +203,11 @@ func (th *TableHeap) Update(recordId storageLayer.RecordID, record []byte) (stor
 		return newRecordId, true, nil
 	} else if err != nil {
 		th.bm.UnPinPage(recordId.PageId, false)
+		return storageLayer.RecordID{}, false, err
+	}
+
+	if err := th.logChange(page, &wal.Record{Type: wal.RecUpdate, PageID: recordId.PageId, Slot: recordId.SlotNumber, Before: before, After: record}); err != nil {
+		th.bm.UnPinPage(recordId.PageId, true)
 		return storageLayer.RecordID{}, false, err
 	}
 
