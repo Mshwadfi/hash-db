@@ -8,12 +8,11 @@ import (
 var (
 	ErrKeyNotFound  = errors.New("index: key not found")
 	ErrDuplicateKey = errors.New("index: key already exists")
-	ErrNodeFull     = errors.New("index: internal node is full (internal splits come in step 5)")
 )
 
 type BPlusTree struct {
 	bm              *storageLayer.BufferManager
-	rootPageId      uint16 // never changes after NewBPlusTree (see splitRootLeaf)
+	rootPageId      uint16 // never changes after NewBPlusTree (see growRoot)
 	leafMaxKeys     int
 	internalMaxKeys int
 }
@@ -124,23 +123,9 @@ func (t *BPlusTree) Insert(k Key) error {
 		return t.bm.UnPinPage(leafId, true)
 	}
 
-	if leafId == t.rootPageId {
-		err := t.splitRootLeaf(leaf, k)
-		if unpinErr := t.bm.UnPinPage(leafId, true); err == nil {
-			err = unpinErr
-		}
-		return err
-	}
-
-	parentFull, err := t.parentIsFull(path)
-	if err != nil || parentFull {
-		t.bm.UnPinPage(leafId, false)
-		if err != nil {
-			return err
-		}
-		return ErrNodeFull
-	}
-
+	// full leaf: split it, put k in the correct half, then hand (sep, right)
+	//    to the level above. if the leaf is the root, path is empty and
+	//    insertIntoParent goes straight to growRoot.
 	sep, right, rightId, err := t.splitLeaf(leaf)
 	if err != nil {
 		t.bm.UnPinPage(leafId, false)
@@ -191,6 +176,22 @@ func (t *BPlusTree) splitLeaf(leaf *leafNode) (sep Key, right *leafNode, rightId
 	return right.keyAt(0), right, rightId, nil
 }
 
+// splitInternal splits a full, pinned internal node around its middle key.
+// returns the pushed-up key and the new right node, STILL PINNED:
+// the caller must unpin rightId.
+func (t *BPlusTree) splitInternal(node *internalNode) (pushUp Key, right *internalNode, rightId uint16, err error) {
+	rightId, rightPage, err := t.bm.NewPage()
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	right = initInternalNode(rightPage, t.internalMaxKeys)
+
+	pushUp = node.moveUpperHalfTo(right)
+	return pushUp, right, rightId, nil
+}
+
+// insertIntoHalf puts k into the half of a fresh leaf split it belongs to.
+// keys < sep stay left, keys >= sep go right.
 func insertIntoHalf(left, right *leafNode, sep, k Key) {
 	target := left
 	if k.Compare(sep) >= 0 {
@@ -200,69 +201,72 @@ func insertIntoHalf(left, right *leafNode, sep, k Key) {
 	target.InsertAt(i, k)
 }
 
-// splitRootLeaf splits the root while it is still a leaf, keeping its page id.
-// the b tree root page id has to stay the same so we restructre the tree here.
+// walt the path and splits until found a node with room to insert the new entry. if the root is split,
 //
-//	before: root R = [10 20 30 40] (full), insert 25
-//	after:  R = internal [ L | 30 | N ]
-//	        L = [10 20 25] -> N = [30 40]
-func (t *BPlusTree) splitRootLeaf(root *leafNode, k Key) error {
-	sep, right, rightId, err := t.splitLeaf(root)
+//	growRoot is called.
+func (t *BPlusTree) insertIntoParent(path []pathEntry, sep Key, rightId uint16) error {
+	for level := len(path) - 1; level >= 0; level-- {
+		p := path[level]
+
+		page, err := t.bm.FetchPage(p.pageId) // re-fetch: never reuse a view from the way down
+		if err != nil {
+			return err
+		}
+		node := internalFromPage(page, t.internalMaxKeys)
+
+		// room: the incoming entry goes right after the child we came through
+		if !node.isFull() {
+			node.insertEntryAt(p.childIdx, sep, rightId)
+			return t.bm.UnPinPage(p.pageId, true)
+		}
+
+		// full: split this node first
+		pushUp, newRight, newRightId, err := t.splitInternal(node)
+		if err != nil {
+			t.bm.UnPinPage(p.pageId, false)
+			return err
+		}
+
+		// put the entry in its half
+		target := node
+		if sep.Compare(pushUp) >= 0 {
+			target = newRight
+		}
+		target.insertEntryAt(target.childIdxFor(sep), sep, rightId)
+
+		t.bm.UnPinPage(p.pageId, true)
+		t.bm.UnPinPage(newRightId, true)
+
+		// pass the split result to the next level up
+		sep, rightId = pushUp, newRightId
+	}
+
+	// if we reach here then all the path were full and we split the root,
+	//  so growRoot is called to create a new root.
+	return t.growRoot(sep, rightId)
+}
+
+// aftwe root split this rebalances the tree
+func (t *BPlusTree) growRoot(sep Key, rightId uint16) error {
+	rootPage, err := t.bm.FetchPage(t.rootPageId)
 	if err != nil {
 		return err
 	}
 
 	leftId, leftPage, err := t.bm.NewPage()
 	if err != nil {
-		t.bm.UnPinPage(rightId, true)
+		t.bm.UnPinPage(t.rootPageId, false)
 		return err
 	}
-	left := initLeafNode(leftPage, t.leafMaxKeys)
-	root.moveAllTo(left)
-	left.setNextNode(rightId)
 
-	insertIntoHalf(left, right, sep, k)
+	// everything except bytes 8-15: the LSN belongs to each page, not to its contents
+	copy(leftPage.Data[0:8], rootPage.Data[0:8])
+	copy(leftPage.Data[16:], rootPage.Data[16:])
 
-	// set left & right as children of the new root
-	newRoot := initInternalNode(root.page, t.internalMaxKeys)
+	newRoot := initInternalNode(rootPage, t.internalMaxKeys)
 	newRoot.setChildAt(0, leftId)
 	newRoot.insertEntryAt(0, sep, rightId)
 
 	t.bm.UnPinPage(leftId, true)
-	t.bm.UnPinPage(rightId, true)
-	return nil
-}
-
-func (t *BPlusTree) parentIsFull(path []pathEntry) (bool, error) {
-	p := path[len(path)-1]
-	page, err := t.bm.FetchPage(p.pageId)
-	if err != nil {
-		return false, err
-	}
-	full := internalFromPage(page, t.internalMaxKeys).isFull()
-	return full, t.bm.UnPinPage(p.pageId, false)
-}
-
-// insertIntoParent adds (sep, rightId) to the leaf's parent, right after the
-// child we came down through: the new right page sits next to its left half.
-//
-//	parent [ 7 | 30 | 12 | 50 | 19 ], we came through child 1 (page 12),
-//	12 split into 12 + 23 with sep 40:
-//	insertEntryAt(1, 40, 23) -> [ 7 | 30 | 12 | 40 | 23 | 50 | 19 ]
-func (t *BPlusTree) insertIntoParent(path []pathEntry, sep Key, rightId uint16) error {
-	p := path[len(path)-1] // the LAST entry is the direct parent; path[0] is the root
-
-	page, err := t.bm.FetchPage(p.pageId)
-	if err != nil {
-		return err
-	}
-	parent := internalFromPage(page, t.internalMaxKeys)
-
-	if parent.isFull() {
-		t.bm.UnPinPage(p.pageId, false)
-		return ErrNodeFull
-	}
-
-	parent.insertEntryAt(p.childIdx, sep, rightId)
-	return t.bm.UnPinPage(p.pageId, true)
+	return t.bm.UnPinPage(t.rootPageId, true)
 }

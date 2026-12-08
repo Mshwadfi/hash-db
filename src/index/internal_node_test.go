@@ -234,3 +234,53 @@ func TestInternalKeepsLSN(t *testing.T) {
 		t.Errorf("LSN = %d after node operations, want 12345", p.LSN())
 	}
 }
+
+// the middle key is PUSHED UP: it ends up in neither half
+func TestInternalMoveUpperHalfTo(t *testing.T) {
+	tests := []struct {
+		name       string
+		children   []uint16
+		keys       []int64
+		wantPushUp int64
+		wantLeftC  []uint16
+		wantLeftK  []int64
+		wantRightC []uint16
+		wantRightK []int64
+	}{
+		{
+			// [A |10 B |20 C |30 D]  ->  [A |10 B]  up 20  [C |30 D]
+			"odd", []uint16{1, 2, 3, 4}, []int64{10, 20, 30},
+			20, []uint16{1, 2}, []int64{10}, []uint16{3, 4}, []int64{30},
+		},
+		{
+			// [A |10 B |20 C |30 D |40 E]  ->  [A |10 B |20 C]  up 30  [D |40 E]
+			"even", []uint16{1, 2, 3, 4, 5}, []int64{10, 20, 30, 40},
+			30, []uint16{1, 2, 3}, []int64{10, 20}, []uint16{4, 5}, []int64{40},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			left := initInternalNode(storageLayer.NewPage(), len(tt.keys))
+			left.setChildAt(0, tt.children[0])
+			for j, k := range tt.keys {
+				left.insertEntryAt(j, testKey(k), tt.children[j+1])
+			}
+			right := initInternalNode(storageLayer.NewPage(), len(tt.keys))
+
+			pushUp := left.moveUpperHalfTo(right)
+
+			if v, _ := DecodeIntKey(pushUp); v != tt.wantPushUp {
+				t.Errorf("pushUp = %d, want %d", v, tt.wantPushUp)
+			}
+			lc, lk := internalContents(left)
+			rc, rk := internalContents(right)
+			if !reflect.DeepEqual(lc, tt.wantLeftC) || !reflect.DeepEqual(lk, tt.wantLeftK) {
+				t.Errorf("left = children %v keys %v, want %v %v", lc, lk, tt.wantLeftC, tt.wantLeftK)
+			}
+			if !reflect.DeepEqual(rc, tt.wantRightC) || !reflect.DeepEqual(rk, tt.wantRightK) {
+				t.Errorf("right = children %v keys %v, want %v %v", rc, rk, tt.wantRightC, tt.wantRightK)
+			}
+		})
+	}
+}

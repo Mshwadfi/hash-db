@@ -127,6 +127,127 @@ func seq(from, to int64) []int64 {
 	return out
 }
 
+// internalKeys reads the separator values of an internal page
+func internalKeys(t *testing.T, tree *BPlusTree, id uint16) []int64 {
+	t.Helper()
+	page, err := tree.bm.FetchPage(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.bm.UnPinPage(id, false)
+	n := internalFromPage(page, tree.internalMaxKeys)
+	var keys []int64
+	for j := 0; j < n.numKeys(); j++ {
+		v, _ := DecodeIntKey(n.keyAt(j))
+		keys = append(keys, v)
+	}
+	return keys
+}
+
+// checkInvariants walks the whole tree and fails the test if a B+tree rule is broken:
+//
+//  1. keys inside every node strictly increase
+//  2. every key in a subtree lies in the range its parent gives it: [lo, hi)
+//  3. all leaves are at the same depth
+//  4. the leaf chain visits exactly the tree's leaves, left to right, then ends
+//
+// it returns the height (1 = the root is a leaf).
+func checkInvariants(t *testing.T, tree *BPlusTree) int {
+	t.Helper()
+	var leaves []uint16
+	leafDepth := 0
+
+	inRange := func(k, lo, hi Key) bool {
+		return (lo == nil || k.Compare(lo) >= 0) && (hi == nil || k.Compare(hi) < 0)
+	}
+
+	var walk func(id uint16, lo, hi Key, depth int)
+	walk = func(id uint16, lo, hi Key, depth int) {
+		page, err := tree.bm.FetchPage(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// read everything we need, then unpin BEFORE recursing,
+		// so the walk never holds more than one pin
+		var keys []Key
+		var children []uint16
+		leaf := isLeaf(page)
+		if leaf {
+			l := leafFromPage(page, tree.leafMaxKeys)
+			for i := 0; i < l.numKeys(); i++ {
+				keys = append(keys, l.keyAt(i))
+			}
+		} else {
+			n := internalFromPage(page, tree.internalMaxKeys)
+			for j := 0; j < n.numKeys(); j++ {
+				keys = append(keys, n.keyAt(j))
+			}
+			for j := 0; j <= n.numKeys(); j++ {
+				children = append(children, n.childAt(j))
+			}
+		}
+		tree.bm.UnPinPage(id, false)
+
+		for i, k := range keys {
+			if i > 0 && keys[i-1].Compare(k) >= 0 {
+				t.Fatalf("page %d: keys not strictly increasing at position %d", id, i)
+			}
+			if !inRange(k, lo, hi) {
+				v, _ := DecodeIntKey(k)
+				t.Fatalf("page %d: key %d is outside the range its parent gives it", id, v)
+			}
+		}
+
+		if leaf {
+			if leafDepth == 0 {
+				leafDepth = depth
+			} else if depth != leafDepth {
+				t.Fatalf("leaf page %d at depth %d, other leaves at depth %d", id, depth, leafDepth)
+			}
+			leaves = append(leaves, id)
+			return
+		}
+
+		for j, child := range children {
+			childLo, childHi := lo, hi
+			if j > 0 {
+				childLo = keys[j-1]
+			}
+			if j < len(keys) {
+				childHi = keys[j]
+			}
+			walk(child, childLo, childHi, depth+1)
+		}
+	}
+	walk(tree.rootPageId, nil, nil, 1)
+
+	// the chain must list the same leaves in the same order
+	id := leaves[0]
+	for i := 0; ; i++ {
+		if i >= len(leaves) {
+			t.Fatalf("leaf chain is longer than the tree's %d leaves", len(leaves))
+		}
+		if id != leaves[i] {
+			t.Fatalf("leaf chain step %d is page %d, the tree's leaf %d is page %d", i, id, i, leaves[i])
+		}
+		page, err := tree.bm.FetchPage(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		next := leafFromPage(page, tree.leafMaxKeys).nextNode()
+		tree.bm.UnPinPage(id, false)
+		if next == storageLayer.NoNextPageId {
+			if i != len(leaves)-1 {
+				t.Fatalf("leaf chain ends after %d of %d leaves", i+1, len(leaves))
+			}
+			break
+		}
+		id = next
+	}
+	return leafDepth
+}
+
 // ------------------------------ tests ------------------------------ //
 
 // no split: everything fits in the root leaf
@@ -189,25 +310,86 @@ func TestTreeLeafSplitsBelowRoot(t *testing.T) {
 	}
 }
 
-// step 4 limit: when the parent is full, Insert refuses BEFORE changing anything
-func TestTreeErrNodeFullLeavesTreeIntact(t *testing.T) {
+// the 11th key fills the root (3 of 3 separators), so the root itself splits:
+// the middle separator 5 is PUSHED UP into a new root level.
+//
+//	before:            [ L1 | 3 | L2 | 5 | L3 | 7 | L4 ]        L4 = [7 8 9 10]
+//	insert 11:         L4 -> [7 8] + [9 10 11], sep 9 for the full root
+//	split the root:    left [ L1 | 3 | L2 ]   up: 5   right [ L3 | 7 | L4 | 9 | L5 ]
+//	growRoot:          root = [ left | 5 | right ]   (same root page id)
+func TestTreeInternalSplitGrowsRoot(t *testing.T) {
 	tt := newTestTree(t, 4, 3, 8)
-	mustInsert(t, tt.tree, seq(1, 10)...) // root now has 3 of 3 separators, last leaf [7 8 9 10]
+	rootBefore := tt.tree.RootPageId()
+	mustInsert(t, tt.tree, seq(1, 11)...)
 
-	err := tt.tree.Insert(testKey(11)) // needs a split, the root has no room
-	if !errors.Is(err, ErrNodeFull) {
-		t.Fatalf("Insert(11) = %v, want ErrNodeFull", err)
+	if tt.tree.RootPageId() != rootBefore {
+		t.Fatalf("root page id changed: %d -> %d", rootBefore, tt.tree.RootPageId())
 	}
-	if chain := leafChain(t, tt.tree); !reflect.DeepEqual(chain, seq(1, 10)) {
-		t.Errorf("leaf chain after refused insert = %v, want 1..10", chain)
+	if h := checkInvariants(t, tt.tree); h != 3 {
+		t.Fatalf("height = %d, want 3", h)
 	}
-	mustContain(t, tt.tree, 11, false)
 
-	// keys that land in a leaf with room still work
-	if err := tt.tree.Delete(testKey(2)); err != nil {
-		t.Fatal(err)
+	_, rootKeys := rootInfo(t, tt.tree)
+	if !reflect.DeepEqual(rootKeys, []int64{5}) {
+		t.Fatalf("root separators = %v, want [5] (the pushed-up middle key)", rootKeys)
 	}
-	mustInsert(t, tt.tree, 2)
+
+	page, _ := tt.bm.FetchPage(tt.tree.RootPageId())
+	root := internalFromPage(page, 3)
+	leftId, rightId := root.childAt(0), root.childAt(1)
+	tt.bm.UnPinPage(tt.tree.RootPageId(), false)
+
+	if got := internalKeys(t, tt.tree, leftId); !reflect.DeepEqual(got, []int64{3}) {
+		t.Errorf("left internal keys = %v, want [3]", got)
+	}
+	// 5 must be in NEITHER half: it was pushed up, not copied
+	if got := internalKeys(t, tt.tree, rightId); !reflect.DeepEqual(got, []int64{7, 9}) {
+		t.Errorf("right internal keys = %v, want [7 9]", got)
+	}
+
+	if chain := leafChain(t, tt.tree); !reflect.DeepEqual(chain, seq(1, 11)) {
+		t.Errorf("leaf chain = %v, want 1..11", chain)
+	}
+	for v := int64(0); v <= 12; v++ {
+		mustContain(t, tt.tree, v, v >= 1 && v <= 11)
+	}
+}
+
+// with tiny nodes, a few hundred keys build a tree 5+ levels deep.
+// ascending, descending and shuffled orders split different nodes in different places.
+func TestTreeManyLevels(t *testing.T) {
+	const n = 600
+	shuffled := seq(1, n)
+	rand.New(rand.NewSource(7)).Shuffle(len(shuffled), func(i, j int) {
+		shuffled[i], shuffled[j] = shuffled[j], shuffled[i]
+	})
+	descending := seq(1, n)
+	sort.Slice(descending, func(i, j int) bool { return descending[i] > descending[j] })
+
+	orders := map[string][]int64{"ascending": seq(1, n), "descending": descending, "shuffled": shuffled}
+
+	for name, order := range orders {
+		t.Run(name, func(t *testing.T) {
+			tt := newTestTree(t, 4, 3, 1024)
+			for i, v := range order {
+				mustInsert(t, tt.tree, v)
+				if i%50 == 0 {
+					checkInvariants(t, tt.tree)
+				}
+			}
+
+			h := checkInvariants(t, tt.tree)
+			if h < 5 {
+				t.Errorf("height = %d, expected at least 5 levels with leafMax 4, internalMax 3", h)
+			}
+			if chain := leafChain(t, tt.tree); !reflect.DeepEqual(chain, seq(1, n)) {
+				t.Errorf("leaf chain is not 1..%d", n)
+			}
+			for v := int64(0); v <= n+1; v++ {
+				mustContain(t, tt.tree, v, v >= 1 && v <= n)
+			}
+		})
+	}
 }
 
 // a duplicate must be rejected before any split happens
@@ -224,9 +406,9 @@ func TestTreeDuplicateIntoFullLeafDoesNotSplit(t *testing.T) {
 }
 
 // random inserts and deletes, compared after every step with a plain map.
-// leafMax 4 forces many splits; a large internalMax keeps the root from filling.
+// tiny nodes force leaf splits, internal splits and root growth.
 func TestTreeRandomAgainstModel(t *testing.T) {
-	tt := newTestTree(t, 4, maxInternalKeys, 512) // big pool: no evictions, so no fsync per step
+	tt := newTestTree(t, 4, 3, 1024) // big pool: no evictions, so no fsync per step
 	model := map[int64]bool{}
 	r := rand.New(rand.NewSource(42))
 
@@ -258,7 +440,11 @@ func TestTreeRandomAgainstModel(t *testing.T) {
 				t.Fatalf("step %d: Contains(%d) = %v, %v; want %v", step, c, got, err, model[c])
 			}
 		}
+		if step%250 == 0 {
+			checkInvariants(t, tt.tree)
+		}
 	}
+	checkInvariants(t, tt.tree)
 
 	var want []int64
 	for v := range model {
@@ -276,9 +462,8 @@ func TestTreeRandomAgainstModel(t *testing.T) {
 func TestTreePinsBalanced(t *testing.T) {
 	tt := newTestTree(t, 4, 3, 3)
 
-	mustInsert(t, tt.tree, seq(1, 10)...) // root split + leaf splits
+	mustInsert(t, tt.tree, seq(1, 60)...) // leaf splits, internal splits, root growth
 	tt.tree.Insert(testKey(5))            // ErrDuplicateKey
-	tt.tree.Insert(testKey(11))           // ErrNodeFull
 	tt.tree.Delete(testKey(99))           // ErrKeyNotFound
 	tt.tree.Delete(testKey(4))            // success
 	tt.tree.Contains(testKey(3))          // read
@@ -293,8 +478,10 @@ func TestTreePinsBalanced(t *testing.T) {
 
 // a multi-level tree must come back from disk through its root page id
 func TestTreeSurvivesRestart(t *testing.T) {
-	tt := newTestTree(t, 4, 3, 8)
-	mustInsert(t, tt.tree, 7, 3, 9, 1, 10, 5, 2, 8, 4, 6)
+	tt := newTestTree(t, 4, 3, 64)
+	keys := seq(1, 200)
+	rand.New(rand.NewSource(3)).Shuffle(len(keys), func(i, j int) { keys[i], keys[j] = keys[j], keys[i] })
+	mustInsert(t, tt.tree, keys...)
 	root := tt.tree.RootPageId()
 
 	if err := tt.bm.FlushAll(); err != nil {
@@ -309,16 +496,18 @@ func TestTreeSurvivesRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer dm.Close()
-	bm, err := storageLayer.NewBufferManager(8, dm)
+	bm, err := storageLayer.NewBufferManager(8, dm) // small: most pages come from disk
 	if err != nil {
 		t.Fatal(err)
 	}
 	reopened := OpenBPlusTree(bm, root, 4, 3)
 
-	for v := int64(1); v <= 10; v++ {
+	checkInvariants(t, reopened)
+	for v := int64(1); v <= 200; v++ {
 		mustContain(t, reopened, v, true)
 	}
-	if chain := leafChain(t, reopened); !reflect.DeepEqual(chain, seq(1, 10)) {
-		t.Errorf("leaf chain after restart = %v, want 1..10", chain)
+	if chain := leafChain(t, reopened); !reflect.DeepEqual(chain, seq(1, 200)) {
+		t.Errorf("leaf chain after restart is not 1..200")
 	}
+	mustInsert(t, reopened, 201, 0) // and it keeps working after reopening
 }

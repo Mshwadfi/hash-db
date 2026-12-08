@@ -135,17 +135,3 @@ func (l *leafNode) moveUpperHalfTo(r *leafNode) {
 	r.setNumKeys(n - mid)
 	l.setNumKeys(mid)
 }
-
-// moveAllTo moves every key of l into the empty leaf r, leaving l empty.
-// used by the root split: the root's keys move out so the root page can become internal.
-func (l *leafNode) moveAllTo(r *leafNode) {
-	if r.numKeys() != 0 {
-		panic("moveAllTo: right leaf must be empty")
-	}
-
-	n := l.numKeys()
-	copy(r.page.Data[r.keyOffset(0):r.keyOffset(n)], l.page.Data[l.keyOffset(0):l.keyOffset(n)])
-
-	r.setNumKeys(n)
-	l.setNumKeys(0)
-}

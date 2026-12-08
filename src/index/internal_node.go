@@ -141,3 +141,33 @@ func (n *internalNode) removeEntryAt(i int) {
 func (n *internalNode) isFull() bool {
 	return n.numKeys() >= n.maxKeys
 }
+
+// moveUpperHalfTo splits a full node around its middle key and returns that key.
+// the middle key is PUSHED UP: it ends up in neither half, the caller gives it to the parent.
+//
+//	before:  [ c0 | k0 c1 | k1 c2 | k2 c3 ]        n = 3, mid = 1
+//	left:    [ c0 | k0 c1 ]                         keys 0..mid-1, children 0..mid
+//	right:   [ c2 | k2 c3 ]                         keys mid+1..n-1, children mid+1..n
+//	returns: k1
+//
+// right's child0 (c2) sits right after k1 in the bytes, so child0 and all of
+// right's entries are one contiguous run: [childOffset(mid+1), entryOffset(n)).
+func (n *internalNode) moveUpperHalfTo(right *internalNode) Key {
+	if !n.isFull() {
+		panic("moveUpperHalfTo: only a full internal node is split")
+	}
+	if right.numKeys() != 0 {
+		panic("moveUpperHalfTo: right node must be empty")
+	}
+
+	num := n.numKeys()
+	mid := num / 2
+	pushUp := n.keyAt(mid) // a copy, read before the count changes
+
+	src := n.page.Data[n.childOffset(mid+1):n.entryOffset(num)]
+	copy(right.page.Data[right.childOffset(0):right.childOffset(0)+len(src)], src)
+
+	right.setNumKeys(num - mid - 1) // -1: the middle key went up
+	n.setNumKeys(mid)
+	return pushUp
+}
