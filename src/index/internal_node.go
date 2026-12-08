@@ -127,6 +127,17 @@ func (n *internalNode) insertEntryAt(i int, key Key, child uint16) {
 	n.setNumKeys(n.numKeys() + 1)
 }
 
+// removeEntryAt removes key i and its right child i+1 (used by merges in step 7)
+func (n *internalNode) removeEntryAt(i int) {
+	if i < 0 || i >= n.numKeys() {
+		panic("invalid entry index")
+	}
+	num := n.numKeys()
+	// shift only the entries after i, one entry to the left
+	copy(n.page.Data[n.entryOffset(i):n.entryOffset(num-1)], n.page.Data[n.entryOffset(i+1):n.entryOffset(num)])
+	n.setNumKeys(num - 1)
+}
+
 func (n *internalNode) isFull() bool {
 	return n.numKeys() >= n.maxKeys
 }
