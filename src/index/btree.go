@@ -201,6 +201,7 @@ func insertIntoHalf(left, right *leafNode, sep, k Key) {
 }
 
 // splitRootLeaf splits the root while it is still a leaf, keeping its page id.
+// the b tree root page id has to stay the same so we restructre the tree here.
 //
 //	before: root R = [10 20 30 40] (full), insert 25
 //	after:  R = internal [ L | 30 | N ]
