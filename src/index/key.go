@@ -9,11 +9,18 @@ import (
 
 type Key []byte
 
+var minKey = Key{}
+
 const (
 	intSize  = 8
 	ridSize  = 2 + 2
 	keySize  = intSize + ridSize
 	signFlip = uint64(1) << 63
+)
+
+var (
+	minRid = storageLayer.RecordID{PageId: 0, SlotNumber: 0}
+	maxRid = storageLayer.RecordID{PageId: 0xFFFF, SlotNumber: 0xFFFF}
 )
 
 func EncodeIntKey(v int64, rid storageLayer.RecordID) Key {
@@ -41,4 +48,12 @@ func DecodeIntKey(k Key) (int64, storageLayer.RecordID) {
 
 func (k Key) Compare(other Key) int {
 	return bytes.Compare(k, other)
+}
+
+func IntLowerBound(v int64) Key {
+	return EncodeIntKey(v, minRid)
+}
+
+func IntUpperBound(v int64) Key {
+	return EncodeIntKey(v, maxRid)
 }

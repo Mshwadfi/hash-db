@@ -25,6 +25,16 @@ type CreateTableStatement struct {
 
 func (*CreateTableStatement) isStatement() {}
 
+// ---- CREATE INDEX ----
+
+type CreateIndexStatement struct {
+	IndexName  string
+	TableName  string
+	ColumnName string
+}
+
+func (*CreateIndexStatement) isStatement() {}
+
 // ---- INSERT ----
 
 type InsertStatement struct {

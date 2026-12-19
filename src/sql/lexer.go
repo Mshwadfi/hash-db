@@ -32,6 +32,8 @@ var keywords = map[string]TokenType{
 	"DELETE":  TokenKeyword,
 	"CREATE":  TokenKeyword,
 	"TABLE":   TokenKeyword,
+	"INDEX":   TokenKeyword,
+	"ON":      TokenKeyword,
 	"DROP":    TokenKeyword,
 	"INTO":    TokenKeyword,
 	"VALUES":  TokenKeyword,

@@ -3,6 +3,7 @@ package catalog
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"mydb/src/storageLayer"
 	tablemanager "mydb/src/tableManager"
@@ -41,6 +42,10 @@ type Catalog struct {
 	heap       *tablemanager.TableHeap
 	schema     *tuple.Schema // the catalog's own fixed schema
 	serializer *tuple.Serializer
+
+	// indexes table in the catalog (this table contains all indexes in our database)
+	indexes         *tablemanager.TableHeap
+	indexSerializer *tuple.Serializer
 }
 
 const catalogRootPageId = 0
@@ -75,17 +80,31 @@ func OpenCatalog(bm *storageLayer.BufferManager, dm *storageLayer.DiskManager) (
 		}
 	}
 
-	return &Catalog{
+	c := &Catalog{
 		bm:         bm,
 		heap:       heap,
 		schema:     schema,
 		serializer: serializer,
-	}, nil
+	}
+
+	// new files AND files from before indexes existed both get __indexes here
+	if err := c.openIndexesTable(); err != nil {
+		return nil, err
+	}
+	return c, nil
 }
 
 // CreateTable registers a new table with the given name and schema,
 // allocates its storage, and returns a ready-to-use TableHeap for it.
 func (c *Catalog) CreateTable(name string, schema *tuple.Schema) (*tablemanager.TableHeap, error) {
+	if strings.HasPrefix(name, reservedPrefix) {
+		return nil, fmt.Errorf("%w: %q", ErrReservedName, name)
+	}
+	return c.createTable(name, schema)
+}
+
+// createTable skips the reserved-name check, so the catalog can create its own system tables.
+func (c *Catalog) createTable(name string, schema *tuple.Schema) (*tablemanager.TableHeap, error) {
 	if _, _, err := c.lookup(name); err == nil {
 		return nil, ErrTableExists
 	} else if !errors.Is(err, ErrTableNotFound) {

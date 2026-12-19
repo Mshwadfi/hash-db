@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"math"
 	"mydb/src/catalog"
+	"mydb/src/index"
 	"mydb/src/sql"
 	"mydb/src/storageLayer"
+	tablemanager "mydb/src/tableManager"
 	"mydb/src/tuple"
 	"mydb/src/wal"
 )
@@ -78,6 +80,8 @@ func (e *Executor) execute(stmt sql.Statement) (*Result, error) {
 	switch s := stmt.(type) {
 	case *sql.CreateTableStatement:
 		return e.executeCreateTable(s)
+	case *sql.CreateIndexStatement:
+		return e.executeCreateIndex(s)
 	case *sql.InsertStatement:
 		return e.executeInsert(s)
 	case *sql.SelectStatement:
@@ -119,6 +123,9 @@ func (e *Executor) executeCreateTable(stmt *sql.CreateTableStatement) (*Result, 
 
 // execute insert statement
 func (e *Executor) executeInsert(stmt *sql.InsertStatement) (*Result, error) {
+	if err := checkWritable(stmt.TableName); err != nil {
+		return nil, err
+	}
 	table, schema, err := e.catalog.GetTable(stmt.TableName)
 	if err != nil {
 		return nil, fmt.Errorf("Failed to get table: %w", err)
@@ -246,6 +253,9 @@ func matches(c int, op sql.CompareOp) bool {
 
 // execute delete statment
 func (e *Executor) executeDelete(stmt *sql.DeleteStatement) (*Result, error) {
+	if err := checkWritable(stmt.TableName); err != nil {
+		return nil, err
+	}
 	table, schema, err := e.catalog.GetTable(stmt.TableName)
 	if err != nil {
 		return nil, fmt.Errorf("DELETE %s: %w", stmt.TableName, err)
@@ -320,6 +330,9 @@ func (e *Executor) executeDelete(stmt *sql.DeleteStatement) (*Result, error) {
 
 // execute update statement
 func (e *Executor) executeUpdate(stmt *sql.UpdateStatement) (*Result, error) {
+	if err := checkWritable(stmt.TableName); err != nil {
+		return nil, err
+	}
 	table, schema, err := e.catalog.GetTable(stmt.TableName)
 	if err != nil {
 		return nil, fmt.Errorf("UPDATE %s: %w", stmt.TableName, err)
@@ -425,4 +438,95 @@ func (e *Executor) executeUpdate(stmt *sql.UpdateStatement) (*Result, error) {
 	}
 
 	return &Result{Message: fmt.Sprintf("%d row(s) updated", len(affectedRows))}, nil
+}
+
+// execute create index, creates the index and fill the b+tree with the rows exist on the table
+func (e *Executor) executeCreateIndex(stmt *sql.CreateIndexStatement) (*Result, error) {
+	if catalog.IsSystemTable(stmt.TableName) {
+		return nil, fmt.Errorf("CREATE INDEX: %s is a system table", stmt.TableName)
+	}
+
+	ix, err := e.catalog.CreateIndex(stmt.IndexName, stmt.TableName, stmt.ColumnName)
+	if err != nil {
+		return nil, fmt.Errorf("CREATE INDEX: %w", err)
+	}
+
+	table, schema, err := e.catalog.GetTable(stmt.TableName)
+	if err != nil {
+		return nil, fmt.Errorf("CREATE INDEX: %w", err)
+	}
+
+	count, err := buildIndex(ix, table, schema)
+	if err != nil {
+		return nil, fmt.Errorf("CREATE INDEX %s: filling from existing rows: %w", ix.Name, err)
+	}
+
+	return &Result{Message: fmt.Sprintf("Index created successfully (%d rows indexed)", count)}, nil
+}
+
+// for every row on the table insert a key on the index
+func buildIndex(ix *catalog.IndexInfo, table *tablemanager.TableHeap, schema *tuple.Schema) (int, error) {
+	serializer, err := tuple.NewSerializer(schema)
+	if err != nil {
+		return 0, err
+	}
+
+	scanner := table.NewScanner()
+	defer scanner.Close()
+
+	count := 0
+	for {
+		rid, data, ok, err := scanner.Next()
+		if err != nil {
+			return count, err
+		}
+		if !ok {
+			return count, nil
+		}
+
+		row, err := serializer.Deserialize(data)
+		if err != nil {
+			return count, err
+		}
+		key, err := indexKey(ix, row, rid)
+		if err != nil {
+			return count, err
+		}
+		if err := ix.Tree.Insert(key); err != nil {
+			return count, err
+		}
+		count++
+	}
+}
+
+// prepare n index key (value, recordId) for the index table row
+func indexKey(ix *catalog.IndexInfo, row *tuple.Tuple, rid storageLayer.RecordID) (index.Key, error) {
+	val := row.Value(ix.ColumnIdx)
+
+	var v int64
+	switch ix.KeyType {
+	case tuple.TypeInt:
+		n, err := val.AsInt()
+		if err != nil {
+			return nil, err
+		}
+		v = int64(n) // widen: the tree stores every integer as int64
+	case tuple.TypeBigInt:
+		n, err := val.AsBigInt()
+		if err != nil {
+			return nil, err
+		}
+		v = n
+	default:
+		return nil, fmt.Errorf("index %s: unsupported key type %s", ix.Name, ix.KeyType)
+	}
+	return index.EncodeIntKey(v, rid), nil
+}
+
+// checkWritable prevent writes to the catalog own tables like index table.
+func checkWritable(tableName string) error {
+	if catalog.IsSystemTable(tableName) {
+		return fmt.Errorf("%s is a system table and cannot be changed", tableName)
+	}
+	return nil
 }

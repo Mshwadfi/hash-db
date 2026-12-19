@@ -303,11 +303,25 @@ func parseValues(p *Parser) ([]Literal, error) {
 	return values, nil
 }
 
-// parseCreate parses: CREATE TABLE <table> (<column name> <column type>, ...)
-func (p *Parser) parseCreate() (*CreateTableStatement, error) {
+// parseCreate picks CREATE TABLE or CREATE INDEX by the keyword after CREATE
+func (p *Parser) parseCreate() (Statement, error) {
 	if err := p.expectKeyword("CREATE"); err != nil {
 		return nil, err
 	}
+	token := p.peek()
+	if token.Type == TokenKeyword {
+		switch token.Literal {
+		case "TABLE":
+			return p.parseCreateTable()
+		case "INDEX":
+			return p.parseCreateIndex()
+		}
+	}
+	return nil, &ParseError{Message: fmt.Sprintf("Expected TABLE or INDEX, got %s", token.Literal), Pos: token.Pos}
+}
+
+// parseCreateTable parses: TABLE <table> (<column name> <column type>, ...)
+func (p *Parser) parseCreateTable() (*CreateTableStatement, error) {
 	if err := p.expectKeyword("TABLE"); err != nil {
 		return nil, err
 	}
@@ -329,6 +343,36 @@ func (p *Parser) parseCreate() (*CreateTableStatement, error) {
 	}
 
 	return &CreateTableStatement{TableName: tableName, Columns: columns}, nil
+}
+
+// parseCreateIndex parses: INDEX <index> ON <table> (<column>)
+func (p *Parser) parseCreateIndex() (*CreateIndexStatement, error) {
+	if err := p.expectKeyword("INDEX"); err != nil {
+		return nil, err
+	}
+	indexName, err := p.expectIdentifier()
+	if err != nil {
+		return nil, err
+	}
+	if err := p.expectKeyword("ON"); err != nil {
+		return nil, err
+	}
+	tableName, err := p.expectIdentifier()
+	if err != nil {
+		return nil, err
+	}
+	if err := p.expectSymbol("("); err != nil {
+		return nil, err
+	}
+	columnName, err := p.expectIdentifier()
+	if err != nil {
+		return nil, err
+	}
+	if err := p.expectSymbol(")"); err != nil {
+		return nil, err
+	}
+
+	return &CreateIndexStatement{IndexName: indexName, TableName: tableName, ColumnName: columnName}, nil
 }
 
 // parse columns: grammar <column name> <column type>, ...
